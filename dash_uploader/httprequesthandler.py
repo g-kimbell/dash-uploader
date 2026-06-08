@@ -7,6 +7,7 @@ import traceback
 
 from flask import request
 from flask import abort
+from werkzeug.exceptions import HTTPException
 
 from dash_uploader.utils import retry
 
@@ -15,6 +16,23 @@ logger = logging.getLogger(__name__)
 
 def get_chunk_name(uploaded_filename, chunk_number):
     return f"{uploaded_filename}_part_{chunk_number}"
+
+
+def _sanitize_path_component(value):
+    if not value:
+        return value
+    cleaned = value.replace("\\", "/").replace("\0", "")
+    return os.path.basename(cleaned)
+
+
+def _sanitize_upload_id(value):
+    if not value:
+        return value
+    if "/" in value or "\\" in value or ".." in value or "\0" in value:
+        abort(400, "Invalid upload_id")
+    if os.path.basename(value) != value:
+        abort(400, "Invalid upload_id")
+    return value
 
 
 def remove_file(file):
@@ -35,11 +53,13 @@ class RequestData:
         # Available fields: https://github.com/flowjs/flow.js
         self.n_chunks_total = request.form.get("flowTotalChunks", type=int)
         self.chunk_number = request.form.get("flowChunkNumber", default=1, type=int)
-        self.filename = request.form.get("flowFilename", default="error", type=str)
+        self.filename = _sanitize_path_component(
+            request.form.get("flowFilename", default="error", type=str)
+        )
         # 'unique' identifier for the file that is being uploaded.
         # Made of the file size and file name (with relative path, if available)
-        self.unique_identifier = request.form.get(
-            "flowIdentifier", default="error", type=str
+        self.unique_identifier = _sanitize_path_component(
+            request.form.get("flowIdentifier", default="error", type=str)
         )
         # flowRelativePath is the flowFilename with the directory structure included
         # the path is relative to the chosen folder.
@@ -47,15 +67,16 @@ class RequestData:
         if not self.relative_path:
             self.relative_path = self.filename
 
+        self.upload_id = _sanitize_upload_id(
+            request.form.get("upload_id", default="", type=str)
+        )
+
         # Get the chunk data.
         # Type of `chunk_data`: werkzeug.datastructures.FileStorage
         self.chunk_data = request.files["file"]
 
-        self.upload_id = request.form.get("upload_id", default="", type=str)
-
 
 class BaseHttpRequestHandler:
-
     remove_file = staticmethod(retry(wait_time=0.35, max_time=15.0)(remove_file))
 
     def __init__(self, server, upload_folder, use_upload_id):
@@ -83,6 +104,8 @@ class BaseHttpRequestHandler:
     def post(self):
         try:
             return self._post()
+        except HTTPException:
+            raise
         except Exception:
             logger.error(traceback.format_exc())
 
@@ -121,7 +144,6 @@ class BaseHttpRequestHandler:
 
         # combine all the chunks to create the final file
         if upload_complete:
-
             # Make sure all files are finished writing
             # but do not wait forever..
             tried = 0
@@ -165,6 +187,8 @@ class BaseHttpRequestHandler:
     def get(self):
         try:
             return self._get()
+        except HTTPException:
+            raise
         except Exception:
             logger.error(traceback.format_exc())
 
@@ -200,11 +224,19 @@ class BaseHttpRequestHandler:
             abort(404, "Not found")
 
     def get_upload_session_root(self, upload_id):
-        return (
+        candidate = (
             (self.upload_folder / upload_id)
             if self.use_upload_id
             else self.upload_folder
         )
+        resolved = candidate.resolve()
+        root = self.upload_folder.resolve()
+        root_str = str(root)
+        if str(resolved) != root_str and not str(resolved).startswith(
+            root_str + os.sep
+        ):
+            abort(400, "Invalid upload path")
+        return resolved
 
 
 class HttpRequestHandler(BaseHttpRequestHandler):
